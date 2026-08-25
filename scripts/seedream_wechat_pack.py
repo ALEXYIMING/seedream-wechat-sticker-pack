@@ -347,15 +347,16 @@ def process_main_stickers(raw_paths: Iterable[Path], cfg: PackConfig) -> list[Pa
     for src in raw_paths:
         img = Image.open(src).convert("RGBA")
         img = center_crop(img, 1.0)
-        if cfg.transparent_mode == "remove":
-            img = remove_edge_connected_bg(img)
-        elif cfg.transparent_mode == "auto":
-            # 文字型撞色背景通常应保留；只有四角颜色接近且很浅时才去底。
-            bg = detect_bg(img)
-            if max(bg) > 220:
+        # 先缩到 480px 再做背景移除，大幅提速（洪水填充在 4M 像素上跑不动）
+        if cfg.transparent_mode in ("remove", "auto"):
+            img = img.resize((480, 480), Image.Resampling.LANCZOS)
+            if cfg.transparent_mode == "remove":
                 img = remove_edge_connected_bg(img)
-        # Pixel stickers should stay hard-edged; LANCZOS can create semi-transparent halos/blocks.
-        img = img.resize((240, 240), Image.Resampling.NEAREST)
+            elif cfg.transparent_mode == "auto":
+                bg = detect_bg(img)
+                if max(bg) > 220:
+                    img = remove_edge_connected_bg(img)
+        img = img.resize((240, 240), Image.Resampling.LANCZOS)
         out = out_dir / src.name
         img.save(out, "PNG", optimize=True)
         outputs.append(out)
@@ -499,12 +500,19 @@ def validate_outputs(cfg: PackConfig, expected_count: int) -> dict[str, Any]:
 def package_zip(cfg: PackConfig) -> Path:
     out_dir = ensure_dir(cfg.project_dir / "打包")
     zip_path = out_dir / f"{safe_filename(cfg.album_name)}_微信表情物料.zip"
+    # 先汇入总文件夹
+    bundle_name = f"{safe_filename(cfg.album_name)}_完整物料"
+    bundle_dir = cfg.project_dir / bundle_name
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+    for dirname in ["主表情240", "配套图", "文案"]:
+        src = cfg.project_dir / dirname
+        if src.is_dir():
+            shutil.copytree(src, bundle_dir / dirname)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirname in ["主表情240", "配套图", "文案"]:
-            base = cfg.project_dir / dirname
-            for p in sorted(base.rglob("*")):
-                if p.is_file():
-                    zf.write(p, p.relative_to(cfg.project_dir))
+        for p in sorted(bundle_dir.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(cfg.project_dir))
     return zip_path
 
 
@@ -570,6 +578,7 @@ def main() -> None:
         "success": validation["ok"],
         "project_dir": str(cfg.project_dir),
         "raw_dir": str(cfg.project_dir / "原始目录"),
+        "bundle_dir": str(cfg.project_dir / f"{safe_filename(cfg.album_name)}_完整物料"),
         "main_dir": str(cfg.project_dir / "主表情240"),
         "assets_dir": str(cfg.project_dir / "配套图"),
         "copy_dir": str(cfg.project_dir / "文案"),
