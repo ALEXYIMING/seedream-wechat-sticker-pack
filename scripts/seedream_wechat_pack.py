@@ -3,7 +3,7 @@
 Seedream 微信表情包全套物料编排脚本。
 
 职责：
-1. 读取 16 条提示词
+1. 读取有序提示词
 2. 调用 byted-ark-seedream-skill 生成无水印原图
 3. 重命名并平铺到 ./原始目录/
 4. 生成 240×240 主表情、5 张配套图、文案和 zip
@@ -12,7 +12,7 @@ Seedream 微信表情包全套物料编排脚本。
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from tempfile import TemporaryDirectory
 import json
 import os
 import re
@@ -20,18 +20,21 @@ import shutil
 import subprocess
 import sys
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageChops
+    from sticker_matte import load_static, edge_connected, remove_key, check_alpha
 except ImportError:  # pragma: no cover
     print("ERROR: 需要 Pillow：python3 -m pip install pillow", file=sys.stderr)
     sys.exit(1)
 
 
-SEEDREAM_SCRIPT = Path.home() / ".claude/skills/byted-ark-seedream-skill/scripts/generate.js"
+SEEDREAM_SCRIPT = Path(os.environ.get(
+    "SEEDREAM_SCRIPT", Path.home() / ".claude/skills/byted-ark-seedream-skill/scripts/generate.js"
+)).expanduser().resolve()
 
 
 @dataclass
@@ -56,6 +59,9 @@ class PackConfig:
     optimize: bool
     skip_generate: bool
     transparent_mode: str
+    raw_dir: Path
+    art_dir: Path | None
+    pixel_art: bool
 
 
 # -----------------------------
@@ -119,13 +125,15 @@ def parse_markdown_prompts(text: str) -> list[StickerPrompt]:
 
 
 def load_prompts(path: Path) -> list[StickerPrompt]:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     if path.suffix.lower() == ".json":
         data = json.loads(text)
         if isinstance(data, dict):
             data = data.get("stickers") or data.get("prompts") or data.get("items")
         if not isinstance(data, list):
             raise ValueError("JSON 提示词文件应是数组，或包含 stickers/prompts/items 数组")
+        if any(not isinstance(item, dict) for item in data):
+            raise ValueError("每项应为包含标题和提示词的对象")
         return [normalize_prompt_item(item, i) for i, item in enumerate(data)]
     return parse_markdown_prompts(text)
 
@@ -141,7 +149,7 @@ def extract_json(stdout: str) -> dict[str, Any]:
     start = stdout.find("{")
     end = stdout.rfind("}")
     if start < 0 or end < start:
-        raise ValueError(f"无法解析 Seedream 输出：{stdout[:300]}")
+        raise ValueError("无法解析 Seedream 输出，请检查生成状态，勿自动重试")
     return json.loads(stdout[start:end + 1])
 
 
@@ -164,51 +172,48 @@ def run_seedream(prompt: str, cfg: PackConfig) -> Path:
         stderr=subprocess.PIPE,
         timeout=600,
     )
-    if proc.stderr:
-        print(proc.stderr, end="")
     if proc.returncode != 0:
-        raise RuntimeError(proc.stdout or proc.stderr or "Seedream 调用失败")
+        raise RuntimeError(f"Seedream 调用失败，退出码 {proc.returncode}，请核对生成状态")
     result = extract_json(proc.stdout)
     images = result.get("images") or []
     for img in images:
         local_path = img.get("local_path")
         if img.get("download_success") and local_path:
-            return Path(local_path)
+            return cfg.project_dir / local_path
     raise RuntimeError("Seedream 没有下载成功的图片")
 
 
-def generate_originals(prompts: list[StickerPrompt], cfg: PackConfig) -> list[Path]:
-    raw_dir = ensure_dir(cfg.project_dir / "原始目录")
-    outputs: list[Path] = []
-    for i, item in enumerate(prompts, 1):
-        dest = raw_dir / f"{item.id}_{safe_filename(item.title)}.png"
-        if cfg.skip_generate:
-            if not dest.exists():
-                print(f"  ⚠️ 跳过生成，但未找到 {dest.name}")
-            else:
-                outputs.append(dest)
+def originals(prompts, cfg):
+    if not prompts or len({p.id for p in prompts}) != len(prompts):
+        raise ValueError("提示词为空或存在重复编号")
+    if any(not re.fullmatch(r"[0-9]{2,}", p.id) or not p.prompt.strip() or
+           not p.title or len(p.title.splitlines()) != 1 for p in prompts):
+        raise ValueError("请检查数字编号、单行标题及提示词")
+    return [cfg.raw_dir / f"{item.id}_{safe_filename(item.title)}.png" for item in prompts]
+
+
+def generate_originals(prompts, cfg, paths):
+    if cfg.skip_generate:
+        missing = [p.name for p in paths if not p.is_file()]
+        if missing:
+            raise ValueError("缺少原图 " + ", ".join(missing))
+        return
+    if all(p.is_file() for p in paths):
+        return
+    if not SEEDREAM_SCRIPT.is_file() or not shutil.which("node"):
+        raise FileNotFoundError("缺少 Node 或 Seedream generate.js，请核对 SEEDREAM_SCRIPT")
+    cfg.raw_dir.mkdir(parents=True, exist_ok=True)
+    for item, dest in zip(prompts, paths):
+        if dest.exists():
+            print(f"复用 {dest.name}")
             continue
-
-        print(f"\n=== 生成 {i}/{len(prompts)}：{item.id} {item.title} ===")
+        print(f"生成 {dest.name}")
         src = run_seedream(item.prompt, cfg)
+        image = load_static(src)
         if src.resolve() != dest.resolve():
-            if dest.exists():
-                dest.unlink()
-            shutil.move(str(src), str(dest))
-            meta = src.with_name(src.stem.rsplit("_", 1)[0] + "_metadata.json")
-            if meta.exists():
-                meta_dest = raw_dir / f"{item.id}_{safe_filename(item.title)}_metadata.json"
-                if meta_dest.exists():
-                    meta_dest.unlink()
-                shutil.move(str(meta), str(meta_dest))
-        outputs.append(dest)
-        print(f"  ✓ 原图: {dest}")
-    return outputs
+            with dest.open("xb") as handle:
+                image.save(handle, "PNG")
 
-
-# -----------------------------
-# Image processing
-# -----------------------------
 
 def center_crop(img: Image.Image, ratio: float = 1.0) -> Image.Image:
     w, h = img.size
@@ -232,131 +237,53 @@ def detect_bg(img: Image.Image) -> tuple[int, int, int]:
     return tuple(sorted(channel)[len(channel) // 2] for channel in zip(*vals))
 
 
-def color_dist2(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
-
-
-def collect_edge_palette(rgb: Image.Image, step: int = 16) -> list[tuple[int, int, int]]:
-    w, h = rgb.size
-    pix = rgb.load()
-    pts: list[tuple[int, int]] = []
-    for x in range(0, w, step):
-        pts.append((x, 0))
-        pts.append((x, h - 1))
-    for y in range(0, h, step):
-        pts.append((0, y))
-        pts.append((w - 1, y))
-    # Seedream often adds shaded/vignetted borders. Include near-corner interior samples
-    # so transparent-mode remove can clear those connected background blocks too.
-    for margin in [0, 24, 48, 80, 128, 192]:
-        if margin < w and margin < h:
-            pts.extend([
-                (margin, margin),
-                (w - 1 - margin, margin),
-                (margin, h - 1 - margin),
-                (w - 1 - margin, h - 1 - margin),
-            ])
-    return [pix[x, y] for x, y in pts]
-
-
-def remove_edge_connected_bg(img: Image.Image, threshold: int = 92, edge_step: int = 16) -> Image.Image:
-    """Remove Seedream backgrounds connected to the image edge.
-
-    A single median corner color misses high-saturation generated backgrounds with
-    gradients or vignetted borders. This samples many edge colors, marks pixels
-    close to that palette, and flood-fills only from the edge so foreground pixels
-    with similar colors are preserved.
-    """
-    img = img.convert("RGBA")
+def remove_edge_connected_bg(img):
+    # Sample the actual perimeter only. Interior corner samples can hit the subject.
     rgb = img.convert("RGB")
-    pix = rgb.load()
     w, h = rgb.size
-    palette = collect_edge_palette(rgb, edge_step)
-    threshold2 = threshold * threshold
-
-    candidate = bytearray(w * h)
-    for y in range(h):
-        row = y * w
-        for x in range(w):
-            color = pix[x, y]
-            if any(color_dist2(color, bg) <= threshold2 for bg in palette):
-                candidate[row + x] = 1
-
-    remove = bytearray(w * h)
-    queue: deque[tuple[int, int]] = deque()
-
-    def enqueue(x: int, y: int) -> None:
-        idx = y * w + x
-        if candidate[idx] and not remove[idx]:
-            remove[idx] = 1
-            queue.append((x, y))
-
-    for x in range(w):
-        enqueue(x, 0)
-        enqueue(x, h - 1)
-    for y in range(h):
-        enqueue(0, y)
-        enqueue(w - 1, y)
-
-    while queue:
-        x, y = queue.popleft()
-        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-            if 0 <= nx < w and 0 <= ny < h:
-                idx = ny * w + nx
-                if candidate[idx] and not remove[idx]:
-                    remove[idx] = 1
-                    queue.append((nx, ny))
-
+    strips = [(0, 0, w, 1), (0, h-1, w, h), (0, 0, 1, h), (w-1, 0, w, h)]
+    swatches = Image.new("RGB", (2*w + 2*h, 1))
+    offset = 0
+    for rect in strips:
+        edge = rgb.crop(rect)
+        if edge.height > 1:
+            edge = edge.transpose(Image.Transpose.ROTATE_90)
+        swatches.paste(edge, (offset, 0))
+        offset += edge.width
+    colors = swatches.quantize(colors=8).convert("RGB").getcolors()
+    if any(hi - lo > 85 for lo, hi in swatches.getextrema()):
+        raise ValueError("画布四边颜色不一致，请检查触边主体或先分离复杂背景")
+    mask = Image.new("L", rgb.size)
+    for _, color in colors:
+        dr, dg, db = ImageChops.difference(rgb, Image.new("RGB", rgb.size, color)).split()
+        distance = ImageChops.lighter(dr, ImageChops.lighter(dg, db))
+        mask = ImageChops.lighter(mask, distance.point(lambda x: 255 if x < 32 else 0))
     out = img.copy()
-    out_pix = out.load()
-    for y in range(h):
-        row = y * w
-        for x in range(w):
-            r, g, b, a = out_pix[x, y]
-            if remove[row + x]:
-                # Keep RGB for previewers that ignore/flatten alpha incorrectly.
-                out_pix[x, y] = (r, g, b, 0)
-            else:
-                out_pix[x, y] = (r, g, b, 255)
-    return out
-
-
-def remove_solid_bg(img: Image.Image, threshold: int = 28) -> Image.Image:
-    # Keep the old simple remover available for narrow pure-background cases.
-    img = img.convert("RGBA")
-    bg = detect_bg(img)
-    pix = img.load()
-    w, h = img.size
-    transparent_rgb = bg
-    for y in range(h):
-        for x in range(w):
-            r, g, b, a = pix[x, y]
-            dist = ((r - bg[0]) ** 2 + (g - bg[1]) ** 2 + (b - bg[2]) ** 2) ** 0.5
-            if dist < threshold:
-                # Keep transparent pixels carrying the original light background RGB.
-                # Some previewers render RGB even when alpha is 0; black RGB here shows as black blocks.
-                pix[x, y] = (transparent_rgb[0], transparent_rgb[1], transparent_rgb[2], 0)
-            else:
-                pix[x, y] = (r, g, b, 255)
-    return img
+    out.putalpha(ImageChops.invert(edge_connected(mask)))
+    return check_alpha(out)
 
 
 def process_main_stickers(raw_paths: Iterable[Path], cfg: PackConfig) -> list[Path]:
     out_dir = ensure_dir(cfg.project_dir / "主表情240")
     outputs: list[Path] = []
     for src in raw_paths:
-        img = Image.open(src).convert("RGBA")
-        img = center_crop(img, 1.0)
-        # 先缩到 480px 再做背景移除，大幅提速（洪水填充在 4M 像素上跑不动）
-        if cfg.transparent_mode in ("remove", "auto"):
-            img = img.resize((480, 480), Image.Resampling.LANCZOS)
-            if cfg.transparent_mode == "remove":
+        img = load_static(src)
+        opaque = img.getchannel("A").getextrema()[0] == 255
+        resample = Image.Resampling.NEAREST if cfg.pixel_art else Image.Resampling.LANCZOS
+        if cfg.transparent_mode == "keep" and opaque:
+            img = center_crop(img, 1.0)
+        elif opaque:
+            r, g, b = detect_bg(img)
+            if max(g - max(r, b), min(r, b) - g) >= 110:
+                img = remove_key(img)
+            elif cfg.transparent_mode == "remove" or min(r, g, b) > 220:
+                img.thumbnail((960, 960), resample)
                 img = remove_edge_connected_bg(img)
-            elif cfg.transparent_mode == "auto":
-                bg = detect_bg(img)
-                if max(bg) > 220:
-                    img = remove_edge_connected_bg(img)
-        img = img.resize((240, 240), Image.Resampling.LANCZOS)
+        img = ImageOps.pad(img, (240, 240), method=resample, color=(0, 0, 0, 0))
+        if cfg.transparent_mode == "remove":
+            check_alpha(img)
+        if not img.getchannel("A").getbbox():
+            raise ValueError(f"空白图 {src.name}")
         out = out_dir / src.name
         img.save(out, "PNG", optimize=True)
         outputs.append(out)
@@ -384,9 +311,40 @@ def draw_centered(draw: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, fon
     draw.text((x, y), text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=(0, 0, 0))
 
 
+ASSETS = {
+    "banner": ("banner_750x400.png", (750, 400)),
+    "cover": ("cover_240.png", (240, 240)),
+    "icon": ("icon_50.png", (50, 50)),
+    "reward_guide": ("reward_guide_750x560.png", (750, 560)),
+    "reward_thanks": ("reward_thanks_750x750.png", (750, 750)),
+}
+
+
+def review_art(folder):
+    for kind, (name, size) in ASSETS.items():
+        path = folder / name
+        image = load_static(path)
+        with Image.open(path) as raw:
+            if raw.format != "PNG" or image.size != size:
+                raise ValueError(f"{name} 需要 {size} PNG")
+        if path.stat().st_size >= (100000 if kind == "icon" else 500000):
+            raise ValueError(f"{name} 文件过大")
+        if kind in ("cover", "icon"):
+            check_alpha(image)
+        elif image.getchannel("A").getextrema() != (255, 255):
+            raise ValueError(f"{name} 需要不透明背景")
+
+
 def make_assets(main_paths: list[Path], cfg: PackConfig) -> dict[str, Path]:
     out_dir = ensure_dir(cfg.project_dir / "配套图")
-    imgs = [Image.open(p).convert("RGBA") for p in main_paths]
+    if cfg.art_dir:
+        result = {}
+        for kind, (name, _) in ASSETS.items():
+            shutil.copyfile(cfg.art_dir / name, out_dir / name)
+            result[kind] = out_dir / name
+        return result
+    # Local layouts are drafts; they may contain text or opaque cover art.
+    imgs = [load_static(p) for p in main_paths]
     if not imgs:
         raise ValueError("没有主表情，无法生成配套图")
 
@@ -497,28 +455,15 @@ def validate_outputs(cfg: PackConfig, expected_count: int) -> dict[str, Any]:
     return result
 
 
-def package_zip(cfg: PackConfig) -> Path:
-    out_dir = ensure_dir(cfg.project_dir / "打包")
-    zip_path = out_dir / f"{safe_filename(cfg.album_name)}_微信表情物料.zip"
-    # 先汇入总文件夹
-    bundle_name = f"{safe_filename(cfg.album_name)}_完整物料"
-    bundle_dir = cfg.project_dir / bundle_name
-    if bundle_dir.exists():
-        shutil.rmtree(bundle_dir)
-    for dirname in ["主表情240", "配套图", "文案"]:
-        src = cfg.project_dir / dirname
-        if src.is_dir():
-            shutil.copytree(src, bundle_dir / dirname)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(bundle_dir.rglob("*")):
-            if p.is_file():
-                zf.write(p, p.relative_to(cfg.project_dir))
-    return zip_path
+def package_zip(bundle_dir, zip_path):
+    with zipfile.ZipFile(zip_path, "x", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(bundle_dir.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(bundle_dir.parent))
+    with zipfile.ZipFile(zip_path) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("打包校验失败")
 
-
-# -----------------------------
-# CLI
-# -----------------------------
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Seedream 微信表情包全套物料编排")
@@ -534,6 +479,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--optimize", default="true", choices=["true", "false"])
     parser.add_argument("--skip-generate", action="store_true", help="跳过 Seedream，直接处理 原始目录/ 已有图片")
     parser.add_argument("--transparent-mode", default="keep", choices=["keep", "remove", "auto"], help="文字像素图建议 keep，角色图可 remove/auto")
+    parser.add_argument("--raw-dir", type=Path, help="已有原图目录，仅限 --skip-generate")
+    parser.add_argument("--art-dir", type=Path, help="已完成的五张标准 PNG，原样打包")
+    parser.add_argument("--pixel-art", action="store_true")
+    parser.add_argument("--generate", action="store_true", help="按当次授权生成缺图")
+    parser.add_argument("--max-calls", type=int, help="本次已授权的最大生成调用次数")
+    parser.add_argument("--dry-run", action="store_true", help="只列出缺图和计划，不调用生成")
     return parser
 
 
@@ -552,48 +503,77 @@ def main() -> None:
         optimize=args.optimize == "true",
         skip_generate=args.skip_generate,
         transparent_mode=args.transparent_mode,
+        raw_dir=(args.raw_dir or args.project_dir / "原始目录").resolve(),
+        art_dir=args.art_dir.resolve() if args.art_dir else None,
+        pixel_art=args.pixel_art,
     )
-
-    if not SEEDREAM_SCRIPT.exists() and not cfg.skip_generate:
-        raise FileNotFoundError(f"找不到 Seedream 脚本：{SEEDREAM_SCRIPT}")
-
+    if args.skip_generate and args.generate:
+        raise ValueError("不能同时使用 --generate 和 --skip-generate")
+    if args.raw_dir and args.generate:
+        raise ValueError("外部原图目录只用于离线打包")
+    if not 1 <= len(cfg.intro.strip()) <= 80 or not 5 <= len(cfg.tip.strip()) <= 15:
+        raise ValueError("请检查专辑介绍和赞赏引导语长度")
+    if any(not value.strip() or any(char in value for char in "\r\n\t")
+           for value in (cfg.intro, cfg.tip, cfg.album_name)):
+        raise ValueError("文案必须为单行")
     prompts = load_prompts(cfg.prompt_file)
-    if len(prompts) != 16:
-        print(f"⚠️ 当前提示词数量为 {len(prompts)}，微信上架通常需要 16 张主表情。")
-
-    print(f"项目目录: {cfg.project_dir}")
-    print(f"主题: {cfg.theme}")
-    print(f"专辑名: {cfg.album_name}")
-    print(f"无水印: true")
-    print(f"原图目录: {cfg.project_dir / '原始目录'}")
-
-    raw_paths = generate_originals(prompts, cfg)
-    main_paths = process_main_stickers(raw_paths, cfg)
-    assets = make_assets(main_paths, cfg)
-    copy_paths = write_copy(prompts, cfg)
-    validation = validate_outputs(cfg, len(prompts))
-    zip_path = package_zip(cfg)
-
-    summary = {
-        "success": validation["ok"],
-        "project_dir": str(cfg.project_dir),
-        "raw_dir": str(cfg.project_dir / "原始目录"),
-        "bundle_dir": str(cfg.project_dir / f"{safe_filename(cfg.album_name)}_完整物料"),
-        "main_dir": str(cfg.project_dir / "主表情240"),
-        "assets_dir": str(cfg.project_dir / "配套图"),
-        "copy_dir": str(cfg.project_dir / "文案"),
-        "zip_path": str(zip_path),
-        "raw_count": len(raw_paths),
-        "main_count": len(main_paths),
-        "assets": {k: str(v) for k, v in assets.items()},
-        "copy": [str(p) for p in copy_paths],
-        "validation": validation,
-    }
-    summary_path = cfg.project_dir / "打包" / "summary.json"
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print("\n=== 完成 ===")
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    paths = originals(prompts, cfg)
+    if cfg.art_dir:
+        review_art(cfg.art_dir)
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError(f"请使用独立原图文件 {path}")
+        if path.exists():
+            load_static(path)
+    missing = [path.name for path in paths if not path.is_file()]
+    status = dict(total=len(paths), missing=missing, generator_available=bool(
+        SEEDREAM_SCRIPT.is_file() and shutil.which("node")), listing="provided" if cfg.art_dir else "draft")
+    if args.dry_run or not (args.skip_generate or args.generate):
+        print(json.dumps(dict(status, dry_run=True), ensure_ascii=False, indent=2))
+        return
+    if args.generate and (args.max_calls is None or len(missing) > args.max_calls):
+        raise ValueError("需要 --max-calls，缺图数不能超过本次已授权的调用次数")
+    name = safe_filename(cfg.album_name)
+    bundle = cfg.project_dir / f"{name}_完整物料"
+    archive = cfg.project_dir / "打包" / f"{name}_微信表情物料.zip"
+    summary_path = archive.parent / "summary.json"
+    for output in (bundle, archive, summary_path):
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"请使用新的 --project-dir 保留原版 {output}")
+    cfg.project_dir.mkdir(parents=True, exist_ok=True)
+    generate_originals(prompts, cfg, paths)
+    with TemporaryDirectory(dir=cfg.project_dir) as tmp:
+        staging = Path(tmp) / bundle.name
+        local = replace(cfg, project_dir=staging)
+        main_paths = process_main_stickers(paths, local)
+        assets = make_assets(main_paths, local)
+        copy_paths = write_copy(prompts, local)
+        validation = validate_outputs(local, len(prompts))
+        if not validation["ok"]:
+            raise ValueError(validation["errors"])
+        if cfg.art_dir:
+            review_art(staging / "配套图")
+        else:
+            warning = "配套图为本地排版草稿，可能含字或不透明底，待替换与目视检查。"
+            (staging / "文案" / "配图待审.txt").write_text(warning, encoding="utf-8")
+            print(warning)
+        draft = Path(tmp) / archive.name
+        package_zip(staging, draft)
+        archive.parent.mkdir(exist_ok=True)
+        staging.rename(bundle)
+        draft.rename(archive)
+    summary = dict(
+        success=True, raw_count=len(paths), main_count=len(main_paths), validation=validation,
+        project_dir=str(cfg.project_dir), raw_dir=str(cfg.raw_dir), bundle_dir=str(bundle),
+        main_dir=str(bundle / "主表情240"), assets_dir=str(bundle / "配套图"),
+        copy_dir=str(bundle / "文案"), zip_path=str(archive),
+        assets={k: str(bundle / "配套图" / path.name) for k, path in assets.items()},
+        copy=[str(bundle / "文案" / path.name) for path in copy_paths],
+        listing=status["listing"], visual_review="pending", platform_acceptance="not_checked",
+    )
+    content = json.dumps(summary, ensure_ascii=False, indent=2)
+    summary_path.write_text(content, encoding="utf-8")
+    print(content)
 
 
 if __name__ == "__main__":
